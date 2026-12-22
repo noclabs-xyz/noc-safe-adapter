@@ -1,4 +1,4 @@
-# NOC_SafeAdapter (V1.1 — 3-Wallet Atomic Escrow)
+# NOC_SafeAdapter (V1.1: 3-Wallet Atomic Escrow)
 
 [![Foundry CI](https://github.com/noclabs-xyz/noc-safe-adapter/actions/workflows/ci.yml/badge.svg)](https://github.com/noclabs-xyz/noc-safe-adapter/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
@@ -48,7 +48,7 @@ flowchart LR
 
 ## Deployments & Audit Status
 
-- **Monad Mainnet (`143`) — V1 Reference Deployment (Verified `exact_match`):**  
+- **Monad Mainnet (`143`) : V1 Reference Deployment (Verified `exact_match`):**  
   [`0xe4E2fa6f46d2C32e79fC67C4ADD110BEAC78f265`](https://monadvision.com/address/0xe4E2fa6f46d2C32e79fC67C4ADD110BEAC78f265)
 - **V1.1 Status:** Code-complete and verified across the full Foundry unit, fuzz, and invariant suite (`23/23` tests passing).
 - **External Security Audit:** `NOC_SafeAdapter V1.1` is **not yet externally audited**. An external Tier-1 audit is planned prior to scaling partner TVL beyond capped pilot sub-Safes.
