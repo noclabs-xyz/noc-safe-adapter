@@ -68,8 +68,8 @@ flowchart LR
 | :--- | :---: | :---: | :--- | :---: |
 | **Arbitrum One** | `42161` | **V1.2** | [`0xDA17c557a4f66D479A5e3De6a4F1868281f72ceB`](https://arbiscan.io/address/0xDA17c557a4f66D479A5e3De6a4F1868281f72ceB) | Sourcify `exact_match` |
 | **Base Mainnet** | `8453` | **V1.2** | [`0x68CDF96b13Dd7736D1b28DAEB1936ee3193266F6`](https://basescan.org/address/0x68CDF96b13Dd7736D1b28DAEB1936ee3193266F6) | Sourcify `exact_match` |
+| **Monad Mainnet** | `143` | **V1.2** | [`0xF854a26ad8f55C9F3EE1237d25aD60d4EBB1044A`](https://monadvision.com/address/0xF854a26ad8f55C9F3EE1237d25aD60d4EBB1044A) | Sourcify `exact_match` |
 | **Arc Testnet** | `5042002` | **V1.2** | [`0xe4E2fa6f46d2C32e79fC67C4ADD110BEAC78f265`](https://explorer.testnet.arc.io/address/0xe4e2fa6f46d2c32e79fc67c4add110beac78f265) | Blockscout `Pass - Verified` |
-| **Monad Mainnet** | `143` | V1 | [`0xe4E2fa6f46d2C32e79fC67C4ADD110BEAC78f265`](https://monadvision.com/address/0xe4E2fa6f46d2C32e79fC67C4ADD110BEAC78f265) | Sourcify `exact_match` |
 
 - **Test Suite Status:** `29/29` Foundry unit, multi-venue, and fuzz tests passing (`1,000` fuzz runs per test).
 - **External Security Audit:** `NOC_SafeAdapter V1.2` is **not yet externally audited**. An external Tier-1 audit is planned prior to scaling partner TVL beyond capped pilot sub-Safes.
