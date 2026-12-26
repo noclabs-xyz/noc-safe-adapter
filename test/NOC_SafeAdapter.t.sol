@@ -135,6 +135,125 @@ contract MockAtomicSettler {
     }
 }
 
+/// @dev Mimics UniswapX V2/V3/Priority Reactor Direct Fill (`execute` without callback).
+contract MockUniswapXReactor {
+    function execute(
+        address swapper,
+        address inputToken,
+        uint256 inputAmount,
+        address outputToken,
+        uint256 outputAmount,
+        address outputRecipient
+    ) external {
+        // 1. Pull swapper's input token (Permit2) -> transfer to filler (msg.sender)
+        IERC20(inputToken).transferFrom(swapper, msg.sender, inputAmount);
+        // 2. Pull filler's output token via ERC-20 allowance -> transfer to outputRecipient
+        IERC20(outputToken).transferFrom(msg.sender, outputRecipient, outputAmount);
+    }
+}
+
+/// @dev Mimics LI.FI OIF two-contract same-chain atomic settlement (`OutputSettlerSimple` + `InputSettler`).
+contract MockLiFiOutputSettler {
+    mapping(bytes32 => address) public filledBy;
+
+    function fill(
+        bytes32 orderId,
+        address outputToken,
+        uint256 outputAmount,
+        address recipient
+    ) external {
+        IERC20(outputToken).transferFrom(msg.sender, recipient, outputAmount);
+        filledBy[orderId] = msg.sender;
+    }
+}
+
+contract MockLiFiInputSettler {
+    MockLiFiOutputSettler public immutable outputSettler;
+    mapping(bytes32 => bool) public finalised;
+
+    constructor(MockLiFiOutputSettler _outputSettler) {
+        outputSettler = _outputSettler;
+    }
+
+    function finalise(
+        bytes32 orderId,
+        address inputToken,
+        uint256 inputAmount,
+        address payoutRecipient
+    ) external {
+        require(!finalised[orderId], "already finalised");
+        require(outputSettler.filledBy(orderId) == msg.sender, "not filled by caller");
+        finalised[orderId] = true;
+        IERC20(inputToken).transfer(payoutRecipient, inputAmount);
+    }
+}
+
+/// @dev Mimics 0x V2 decoupled `AllowanceHolder` + `Settler` (or 1inch Permit2 / CoW VaultRelayer).
+contract MockAllowanceHolder {
+    mapping(address => bool) public authorizedSettlers;
+
+    function authorize(address s) external {
+        authorizedSettlers[s] = true;
+    }
+
+    function transferFrom(address token, address owner, address recipient, uint256 amount) external {
+        require(authorizedSettlers[msg.sender], "unauthorized settler");
+        IERC20(token).transferFrom(owner, recipient, amount);
+    }
+}
+
+contract MockZeroExSettler {
+    MockAllowanceHolder public immutable allowanceHolder;
+
+    constructor(MockAllowanceHolder _ah) {
+        allowanceHolder = _ah;
+    }
+
+    function execute(
+        address makerAsset,
+        uint256 makerAmount,
+        address takerAsset,
+        uint256 takerAmount,
+        address recipient
+    ) external {
+        allowanceHolder.transferFrom(makerAsset, msg.sender, recipient, makerAmount);
+        IERC20(takerAsset).transfer(msg.sender, takerAmount);
+    }
+}
+
+/// @dev Mimics CoW Protocol GPv2Settlement executing NOC_SafeAdapter.fillKyberRfq as a mid-interaction.
+contract MockCoWGPv2Settlement {
+    function settleWithMidInteraction(
+        NOC_SafeAdapter adapter,
+        address user,
+        uint256 actualTakerAmount,
+        NOC_SafeAdapter.KyberRfqOrder calldata order,
+        bytes calldata sig
+    ) external {
+        // 1. Pull user's sellToken into GPv2Settlement (via VaultRelayer)
+        IERC20(order.takerAsset).transferFrom(user, address(this), actualTakerAmount);
+        // 2. Mid-interaction: approve NOC_SafeAdapter and fill directly (recipient = GPv2Settlement)
+        IERC20(order.takerAsset).approve(address(adapter), actualTakerAmount);
+        uint256 delivered = adapter.fillKyberRfq(actualTakerAmount, order, sig);
+        // 3. Deliver buyToken from GPv2Settlement to user
+        IERC20(order.makerAsset).transfer(user, delivered);
+    }
+}
+
+/// @dev Mimics Arc Network Transaction Memo precompile/contract emitting reconciliation metadata.
+contract MockArcMemo {
+    event Memo(bytes32 indexed memoId, address indexed caller, bytes memoData);
+
+    bytes32 public lastMemoId;
+    bytes public lastMemoData;
+
+    function emitMemo(bytes32 memoId, bytes calldata memoData) external {
+        lastMemoId = memoId;
+        lastMemoData = memoData;
+        emit Memo(memoId, msg.sender, memoData);
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Exhaustive Security, Functional & Fuzz Test Suite
 // -----------------------------------------------------------------------------
@@ -916,5 +1035,234 @@ contract NOCSafeAdapterTest is Test {
         vm.prank(kyberExecutor);
         vm.expectRevert(NOC_SafeAdapter.ZeroAddress.selector);
         adapter.fillKyberRfq(order.signedTakerAmount, order, sig);
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. V1.2 Universal Multi-Venue Settlement Tests
+    //    (UniswapX Direct Fill, LI.FI OIF Batch, CoW Swap, 0x AllowanceHolder, Arc Memo)
+    // -------------------------------------------------------------------------
+
+    function test_v12_uniswapX_directFill_reactorExecute() public {
+        MockUniswapXReactor reactor = new MockUniswapXReactor();
+        address swapper = makeAddr("uniswapXSwapper");
+
+        vm.prank(address(safe));
+        adapter.setSettler(address(reactor), true);
+
+        // Swapper sells 6,010 USDC for 2 WETH ($6,000 oracle, +$10 spread)
+        usdc.mint(swapper, 6_010 * 1e6);
+        vm.prank(swapper);
+        usdc.approve(address(reactor), 6_010 * 1e6);
+
+        bytes memory data = abi.encodeCall(
+            MockUniswapXReactor.execute,
+            (swapper, address(usdc), 6_010 * 1e6, address(weth), 2 * 1e18, swapper)
+        );
+
+        uint256 safeUsdcBefore = usdc.balanceOf(address(safe));
+
+        vm.prank(operator);
+        uint256 netReceived = adapter.executeAtomicRfq(address(usdc), address(weth), 2 * 1e18, address(reactor), data);
+
+        assertEq(netReceived, 6_010 * 1e6);
+        assertEq(weth.balanceOf(swapper), 2 * 1e18);
+        assertEq(usdc.balanceOf(address(safe)), safeUsdcBefore + 6_010 * 1e6);
+        assertEq(weth.allowance(address(adapter), address(reactor)), 0);
+        assertEq(weth.balanceOf(address(adapter)), 0);
+        assertEq(usdc.balanceOf(address(adapter)), 0);
+    }
+
+    function test_v12_lifiOif_sameChainAtomicBatch_outputAndInputSettler() public {
+        MockLiFiOutputSettler outSettler = new MockLiFiOutputSettler();
+        MockLiFiInputSettler inSettler = new MockLiFiInputSettler(outSettler);
+
+        vm.startPrank(address(safe));
+        adapter.setSettler(address(outSettler), true);
+        adapter.setSettler(address(inSettler), true);
+        adapter.setRiskAndFeeParams(MAX_DEV_BPS, 0, 3_000, feeRecipient, address(seqFeed), 3600);
+        vm.stopPrank();
+
+        // Escrow holds 9,030 USDC for a same-chain LI.FI intent requesting 3 WETH ($9,000 oracle, +$30 spread)
+        usdc.mint(address(inSettler), 9_030 * 1e6);
+        bytes32 orderId = keccak256("lifi-oif-order-2047");
+
+        NOC_SafeAdapter.BatchStep[] memory steps = new NOC_SafeAdapter.BatchStep[](2);
+        steps[0] = NOC_SafeAdapter.BatchStep({
+            target: address(outSettler),
+            callData: abi.encodeCall(MockLiFiOutputSettler.fill, (orderId, address(weth), 3 * 1e18, userRecipient))
+        });
+        steps[1] = NOC_SafeAdapter.BatchStep({
+            target: address(inSettler),
+            callData: abi.encodeCall(
+                MockLiFiInputSettler.finalise,
+                (orderId, address(usdc), 9_030 * 1e6, address(adapter))
+            )
+        });
+
+        uint256 safeUsdcBefore = usdc.balanceOf(address(safe));
+
+        vm.prank(operator);
+        uint256 netReceived = adapter.executeAtomicBatchRfq(
+            address(usdc),
+            address(weth),
+            3 * 1e18,
+            address(outSettler),
+            steps
+        );
+
+        // User received 3 WETH, NOC Labs received 30% of $30 surplus ($9), Safe kept $9,021 (+$21)
+        assertEq(weth.balanceOf(userRecipient), 3 * 1e18);
+        assertEq(usdc.balanceOf(feeRecipient), 9 * 1e6);
+        assertEq(netReceived, 9_021 * 1e6);
+        assertEq(usdc.balanceOf(address(safe)) - safeUsdcBefore, 9_021 * 1e6);
+        assertEq(weth.allowance(address(adapter), address(outSettler)), 0);
+        assertEq(weth.balanceOf(address(adapter)), 0);
+        assertEq(usdc.balanceOf(address(adapter)), 0);
+    }
+
+    function test_v12_zeroEx_decoupledAllowanceHolderBatch() public {
+        MockAllowanceHolder allowanceHolder = new MockAllowanceHolder();
+        MockZeroExSettler zeroExSettler = new MockZeroExSettler(allowanceHolder);
+        allowanceHolder.authorize(address(zeroExSettler));
+
+        vm.startPrank(address(safe));
+        adapter.setSettler(address(allowanceHolder), true);
+        adapter.setSettler(address(zeroExSettler), true);
+        vm.stopPrank();
+
+        usdc.mint(address(zeroExSettler), 3_015 * 1e6);
+
+        NOC_SafeAdapter.BatchStep[] memory steps = new NOC_SafeAdapter.BatchStep[](1);
+        steps[0] = NOC_SafeAdapter.BatchStep({
+            target: address(zeroExSettler),
+            callData: abi.encodeCall(
+                MockZeroExSettler.execute,
+                (address(weth), 1 * 1e18, address(usdc), 3_015 * 1e6, userRecipient)
+            )
+        });
+
+        uint256 safeUsdcBefore = usdc.balanceOf(address(safe));
+
+        // Approval goes to `allowanceHolder`, call goes to `zeroExSettler`!
+        vm.prank(operator);
+        uint256 netReceived = adapter.executeAtomicBatchRfq(
+            address(usdc),
+            address(weth),
+            1 * 1e18,
+            address(allowanceHolder),
+            steps
+        );
+
+        assertEq(netReceived, 3_015 * 1e6);
+        assertEq(weth.balanceOf(userRecipient), 1 * 1e18);
+        assertEq(usdc.balanceOf(address(safe)) - safeUsdcBefore, 3_015 * 1e6);
+        assertEq(weth.allowance(address(adapter), address(allowanceHolder)), 0);
+        assertEq(weth.balanceOf(address(adapter)), 0);
+        assertEq(usdc.balanceOf(address(adapter)), 0);
+    }
+
+    function test_v12_cowSwap_gpv2Settlement_midInteraction() public {
+        MockCoWGPv2Settlement gpv2 = new MockCoWGPv2Settlement();
+        address cowUser = makeAddr("cowTrader");
+
+        vm.prank(address(safe));
+        adapter.setRfqSender(address(gpv2), true);
+
+        usdc.mint(cowUser, 6_020 * 1e6);
+        vm.prank(cowUser);
+        usdc.approve(address(gpv2), 6_020 * 1e6);
+
+        // Recipient is GPv2Settlement so CoW can settle the batch atomically
+        NOC_SafeAdapter.KyberRfqOrder memory order = NOC_SafeAdapter.KyberRfqOrder({
+            takerAsset: address(usdc),
+            makerAsset: address(weth),
+            signedTakerAmount: 6_020 * 1e6,
+            signedMakerAmount: 2 * 1e18,
+            signedAlphaFeeMaker: 0,
+            recipient: address(gpv2),
+            deadline: block.timestamp + 30,
+            nonce: 9101
+        });
+        bytes memory sig = _signOrder(order);
+
+        uint256 safeUsdcBefore = usdc.balanceOf(address(safe));
+        gpv2.settleWithMidInteraction(adapter, cowUser, 6_020 * 1e6, order, sig);
+
+        assertEq(weth.balanceOf(cowUser), 2 * 1e18);
+        assertEq(usdc.balanceOf(address(safe)) - safeUsdcBefore, 6_020 * 1e6);
+        assertEq(weth.balanceOf(address(adapter)), 0);
+        assertEq(usdc.balanceOf(address(adapter)), 0);
+    }
+
+    function test_v12_arc_transactionMemo_atomicReconciliationBatch() public {
+        MockArcMemo arcMemo = new MockArcMemo();
+
+        vm.prank(address(safe));
+        adapter.setSettler(address(arcMemo), true);
+
+        bytes32 memoId = keccak256("ARC-FX-INV-2026-001");
+        bytes memory memoPayload = bytes("NOC_RFQ|USDC_WETH|SAFE_TREASURY");
+
+        NOC_SafeAdapter.BatchStep[] memory steps = new NOC_SafeAdapter.BatchStep[](2);
+        steps[0] = NOC_SafeAdapter.BatchStep({
+            target: address(settler),
+            callData: abi.encodeCall(
+                MockAtomicSettler.settleSwap,
+                (address(weth), 1 * 1e18, address(usdc), 3_010 * 1e6)
+            )
+        });
+        steps[1] = NOC_SafeAdapter.BatchStep({
+            target: address(arcMemo),
+            callData: abi.encodeCall(MockArcMemo.emitMemo, (memoId, memoPayload))
+        });
+
+        vm.prank(operator);
+        uint256 netReceived = adapter.executeAtomicBatchRfq(
+            address(usdc),
+            address(weth),
+            1 * 1e18,
+            address(settler),
+            steps
+        );
+
+        assertEq(netReceived, 3_010 * 1e6);
+        assertEq(arcMemo.lastMemoId(), memoId);
+        assertEq(arcMemo.lastMemoData(), memoPayload);
+        assertEq(weth.allowance(address(adapter), address(settler)), 0);
+    }
+
+    function test_v12_revert_batchSecurityGuards() public {
+        NOC_SafeAdapter.BatchStep[] memory emptySteps = new NOC_SafeAdapter.BatchStep[](0);
+
+        // 1. Empty batch
+        vm.prank(operator);
+        vm.expectRevert(NOC_SafeAdapter.InvalidConfig.selector);
+        adapter.executeAtomicBatchRfq(address(usdc), address(weth), 1e18, address(settler), emptySteps);
+
+        // 2. Unauthorized approvalSpender
+        NOC_SafeAdapter.BatchStep[] memory s1 = new NOC_SafeAdapter.BatchStep[](1);
+        s1[0] = NOC_SafeAdapter.BatchStep({target: address(settler), callData: ""});
+
+        vm.prank(operator);
+        vm.expectRevert(NOC_SafeAdapter.UnauthorizedSettler.selector);
+        adapter.executeAtomicBatchRfq(address(usdc), address(weth), 1e18, attacker, s1);
+
+        // 3. Unauthorized second target in batch (e.g. rogue InputSettler)
+        NOC_SafeAdapter.BatchStep[] memory s2 = new NOC_SafeAdapter.BatchStep[](2);
+        s2[0] = NOC_SafeAdapter.BatchStep({target: address(settler), callData: ""});
+        s2[1] = NOC_SafeAdapter.BatchStep({target: attacker, callData: ""});
+
+        vm.prank(operator);
+        vm.expectRevert(NOC_SafeAdapter.UnauthorizedSettler.selector);
+        adapter.executeAtomicBatchRfq(address(usdc), address(weth), 1e18, address(settler), s2);
+
+        // 4. Exceeds MAX_BATCH_STEPS (9 > 8)
+        NOC_SafeAdapter.BatchStep[] memory s9 = new NOC_SafeAdapter.BatchStep[](9);
+        for (uint256 i = 0; i < 9; i++) {
+            s9[i] = NOC_SafeAdapter.BatchStep({target: address(settler), callData: ""});
+        }
+        vm.prank(operator);
+        vm.expectRevert(NOC_SafeAdapter.InvalidConfig.selector);
+        adapter.executeAtomicBatchRfq(address(usdc), address(weth), 1e18, address(settler), s9);
     }
 }

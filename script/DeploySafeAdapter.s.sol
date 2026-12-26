@@ -4,11 +4,13 @@ pragma solidity ^0.8.24;
 import {Script, console2} from "forge-std/Script.sol";
 import {NOC_SafeAdapter} from "../src/NOC_SafeAdapter.sol";
 
-/// @notice Deploys an isolated Zero-Deposit, Non-Custodial NOC_SafeAdapter (V1.1) for a client Safe.
+/// @notice Deploys an isolated Zero-Deposit, Non-Custodial NOC_SafeAdapter (V1.2) for a client Safe.
 ///         Auto-configures official Chainlink L2 Sequencer Uptime Feeds where applicable:
 ///           - Base Mainnet (8453):      0xBCF85224fc0756B9Fa45aA7892530B47e10b6433 (grace 3600s)
 ///           - Arbitrum One (42161):     0xFdB631F5EE196F0ed6FAa767959853A9F217697D (grace 3600s)
 ///           - Monad Mainnet (143):      address(0) (L1, no L2 sequencer feed)
+///           - Arc Mainnet (5042):       address(0) (L1, no L2 sequencer feed)
+///           - Arc Testnet (5042002):    address(0) (L1 testnet, no L2 sequencer feed)
 ///           - BNB Smart Chain (56):     address(0) (L1, no L2 sequencer feed)
 ///           - Ink (57073) / 4663:       override via SEQUENCER_FEED when Chainlink sequencer feed is live
 ///
@@ -52,7 +54,7 @@ contract DeploySafeAdapter is Script {
         );
         vm.stopBroadcast();
 
-        console2.log("NOC_SafeAdapter V1.1 deployed:", address(adapter));
+        console2.log("NOC_SafeAdapter V1.2 deployed:", address(adapter));
         console2.log("ChainId:", block.chainid);
         console2.log("Client Safe (immutable):", clientSafe);
         console2.log("Operator:", operator);

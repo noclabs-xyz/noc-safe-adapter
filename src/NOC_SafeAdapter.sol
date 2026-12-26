@@ -39,10 +39,11 @@ interface AggregatorV3Interface {
         );
 }
 
-/// @title NOC_SafeAdapter (V1.1 — 3-Wallet Atomic Escrow)
+/// @title NOC_SafeAdapter (V1.2 — Universal Multi-Venue Atomic Settlement & 3-Wallet Escrow)
 /// @author NOC Labs (https://noclabs.xyz)
 /// @notice Non-custodial, zero-deposit Safe Module enabling sub-2ms Spot RFQ market making
-///         directly from a client-owned Gnosis Safe across KyberSwap PMM, UniswapX, and LI.FI.
+///         directly from a client-owned Gnosis Safe across KyberSwap PMM, UniswapX, LI.FI OIF,
+///         CoW Swap (GPv2Settlement), 0x RFQ (AllowanceHolder), 1inch LOP, Bebop, and Arc StableFX.
 /// @dev Security guarantees:
 ///      1. Zero custody: this contract never holds client funds (0 balance before & after every fill).
 ///      2. Strictly Operation.Call (0): NEVER executes DelegateCall on the client Safe.
@@ -53,6 +54,9 @@ interface AggregatorV3Interface {
 ///      5. Non-breachable per-token minimum balance floors enforced directly on `safe`.
 ///      6. Native KyberSwap PMM amount scaling (`amountInOffset = 4`, first arg = `actualTakerAmount`)
 ///         with exact pro-rata `signedAlphaFeeMaker` segregation to `alphaFeeRecipient`.
+///      7. Universal multi-step atomic batch settlement (`executeAtomicBatchRfq`) supporting decoupled
+///         approval spenders (0x AllowanceHolder, Permit2, CoW VaultRelayer) and two-contract intent
+///         flows (LI.FI OIF OutputSettler + InputSettler, Arc StableFX + Memo).
 contract NOC_SafeAdapter is EIP712, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
@@ -66,6 +70,7 @@ contract NOC_SafeAdapter is EIP712, ReentrancyGuard {
     uint16 public constant MAX_SURPLUS_SHARE_BPS = 8_000; // 80.00% max share of positive surplus above oracle
     uint256 public constant MIN_SCALE_BPS = 8_000; // 80% min KyberSwap amount scaling
     uint256 public constant MAX_SCALE_BPS = 12_000; // 120% max KyberSwap amount scaling
+    uint256 public constant MAX_BATCH_STEPS = 8; // Max atomic calls in executeAtomicBatchRfq
 
     bytes32 public constant KYBER_ORDER_TYPEHASH = keccak256(
         "KyberRfqOrder(address takerAsset,address makerAsset,uint256 signedTakerAmount,uint256 signedMakerAmount,uint256 signedAlphaFeeMaker,address recipient,uint256 deadline,uint256 nonce)"
@@ -93,6 +98,11 @@ contract NOC_SafeAdapter is EIP712, ReentrancyGuard {
         address recipient;
         uint256 deadline;
         uint256 nonce;
+    }
+
+    struct BatchStep {
+        address target;
+        bytes callData;
     }
 
     // -------------------------------------------------------------------------
@@ -134,6 +144,16 @@ contract NOC_SafeAdapter is EIP712, ReentrancyGuard {
 
     event AtomicRfqFilled(
         address indexed settler,
+        address indexed takerAsset,
+        address indexed makerAsset,
+        uint256 takerReceivedNet,
+        uint256 makerSpent,
+        uint256 feePaid
+    );
+
+    event AtomicBatchRfqFilled(
+        address indexed approvalSpender,
+        uint256 stepsCount,
         address indexed takerAsset,
         address indexed makerAsset,
         uint256 takerReceivedNet,
@@ -418,6 +438,136 @@ contract NOC_SafeAdapter is EIP712, ReentrancyGuard {
         );
 
         emit AtomicRfqFilled(settler, takerAsset, makerAsset, netTakerReceived, makerSpent, feePaid);
+    }
+
+    // -------------------------------------------------------------------------
+    // Execution Path #3: Universal Multi-Step Atomic Batch Fill
+    //   (LI.FI OIF Same-Chain, 0x AllowanceHolder, 1inch LOP, CoW, Arc Memo)
+    // -------------------------------------------------------------------------
+
+    /// @notice Executes an atomic multi-step spot RFQ fill across client-approved settlement contracts.
+    /// @dev Supports venues where the ERC-20 approval spender differs from the call target
+    ///      (e.g. 0x AllowanceHolder, Permit2, CoW VaultRelayer) and two-contract intent flows
+    ///      (e.g. LI.FI OIF OutputSettlerSimple.fill + InputSettler.finalise, Arc StableFX + Memo).
+    ///      Every `steps[i].target` and any non-zero `approvalSpender` MUST be whitelisted in `approvedSettlers`.
+    function executeAtomicBatchRfq(
+        address takerAsset,
+        address makerAsset,
+        uint256 amountOut,
+        address approvalSpender,
+        BatchStep[] calldata steps
+    ) external nonReentrant whenNotPaused onlyOperator returns (uint256 netTakerReceived) {
+        uint256 len = steps.length;
+        if (len == 0 || len > MAX_BATCH_STEPS) revert InvalidConfig();
+        if (takerAsset == makerAsset) revert IdenticalTokens();
+        if (amountOut == 0) revert ZeroFillAmount();
+        if (approvalSpender != address(0) && !approvedSettlers[approvalSpender]) {
+            revert UnauthorizedSettler();
+        }
+        for (uint256 i = 0; i < len; ) {
+            if (!approvedSettlers[steps[i].target]) revert UnauthorizedSettler();
+            unchecked {
+                ++i;
+            }
+        }
+
+        _requireEnabledToken(takerAsset);
+        uint256 minFloorOut = _requireEnabledToken(makerAsset).minFloor;
+        _checkSequencer();
+
+        (uint256 safeTakerBefore, uint256 grossTakerReceived, uint256 makerSpent) = _runAtomicBatchLegs(
+            takerAsset,
+            makerAsset,
+            amountOut,
+            minFloorOut,
+            approvalSpender,
+            steps
+        );
+
+        uint256 feePaid;
+        (netTakerReceived, feePaid) = _enforceOracleAndSettleFee(
+            takerAsset,
+            makerAsset,
+            safeTakerBefore,
+            grossTakerReceived,
+            makerSpent
+        );
+
+        emit AtomicBatchRfqFilled(approvalSpender, len, takerAsset, makerAsset, netTakerReceived, makerSpent, feePaid);
+    }
+
+    function _runAtomicBatchLegs(
+        address takerAsset,
+        address makerAsset,
+        uint256 amountOut,
+        uint256 minFloorOut,
+        address approvalSpender,
+        BatchStep[] calldata steps
+    ) internal returns (uint256 safeTakerBefore, uint256 grossTakerReceived, uint256 makerSpent) {
+        uint256 safeMakerBefore = IERC20(makerAsset).balanceOf(safe);
+        if (safeMakerBefore < amountOut || safeMakerBefore - amountOut < minFloorOut) {
+            revert FloorBreached();
+        }
+        safeTakerBefore = IERC20(takerAsset).balanceOf(safe);
+
+        // 1 & 2. Pull scoped `amountOut`, approve decoupled spender, execute batch, zero allowance
+        uint256 pulled = _pullMakerFromSafe(makerAsset, amountOut);
+        _executeApprovedBatch(makerAsset, pulled, approvalSpender, steps);
+
+        // 3 & 4. Sweep proceeds back to Safe & measure exact net Safe deltas
+        (grossTakerReceived, makerSpent) =
+            _sweepAndMeasureSafeDeltas(takerAsset, makerAsset, safeTakerBefore, safeMakerBefore, minFloorOut);
+    }
+
+    function _pullMakerFromSafe(address makerAsset, uint256 amountOut) internal returns (uint256 pulled) {
+        uint256 adapterOutBefore = IERC20(makerAsset).balanceOf(address(this));
+        _safeTransferOut(makerAsset, address(this), amountOut);
+        pulled = IERC20(makerAsset).balanceOf(address(this)) - adapterOutBefore;
+        if (pulled < amountOut) revert SafeTransferShortfall();
+    }
+
+    function _sweepAndMeasureSafeDeltas(
+        address takerAsset,
+        address makerAsset,
+        uint256 safeTakerBefore,
+        uint256 safeMakerBefore,
+        uint256 minFloorOut
+    ) internal returns (uint256 grossTakerReceived, uint256 makerSpent) {
+        uint256 leftoverOut = IERC20(makerAsset).balanceOf(address(this));
+        if (leftoverOut > 0) IERC20(makerAsset).safeTransfer(safe, leftoverOut);
+        uint256 adapterIn = IERC20(takerAsset).balanceOf(address(this));
+        if (adapterIn > 0) IERC20(takerAsset).safeTransfer(safe, adapterIn);
+
+        uint256 safeMakerAfter = IERC20(makerAsset).balanceOf(safe);
+        if (safeMakerAfter < minFloorOut) revert FloorBreached();
+        if (safeMakerBefore <= safeMakerAfter) revert ZeroFillAmount();
+        makerSpent = safeMakerBefore - safeMakerAfter;
+
+        uint256 safeTakerAfter = IERC20(takerAsset).balanceOf(safe);
+        if (safeTakerAfter <= safeTakerBefore) revert ZeroFillAmount();
+        grossTakerReceived = safeTakerAfter - safeTakerBefore;
+    }
+
+    function _executeApprovedBatch(
+        address makerAsset,
+        uint256 pulled,
+        address approvalSpender,
+        BatchStep[] calldata steps
+    ) internal {
+        if (approvalSpender != address(0)) {
+            IERC20(makerAsset).forceApprove(approvalSpender, pulled);
+        }
+        uint256 len = steps.length;
+        for (uint256 i = 0; i < len; ) {
+            (bool ok, ) = steps[i].target.call(steps[i].callData);
+            if (!ok) revert SettlerCallFailed();
+            unchecked {
+                ++i;
+            }
+        }
+        if (approvalSpender != address(0)) {
+            IERC20(makerAsset).forceApprove(approvalSpender, 0);
+        }
     }
 
     function _runAtomicSettlerLegs(
